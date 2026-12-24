@@ -1,0 +1,337 @@
+// InfluSetu — core schema, matching the ER diagram in the PRD & Technical Architecture doc.
+// Agency is the tenant root: everything else scopes back to it via agency_id / workspace_id.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  SUPER_ADMIN
+  AGENCY
+  BRAND
+  INFLUENCER
+}
+
+enum PlanTier {
+  FREE
+  CREATOR
+  AGENCY_STARTER
+  BRAND
+  AGENCY_PROFESSIONAL
+  ENTERPRISE
+}
+
+enum Platform {
+  INSTAGRAM
+  YOUTUBE
+  TIKTOK
+}
+
+enum CampaignStatus {
+  DRAFT
+  INVITATION_SENT
+  NEGOTIATION
+  CONFIRMED
+  CONTENT_SUBMITTED
+  CONTENT_APPROVED
+  PUBLISHED
+  REPORTED
+  CANCELLED
+}
+
+enum CampaignCreatorStatus {
+  INVITED
+  NEGOTIATING
+  CONFIRMED
+  DECLINED
+  CONTENT_SUBMITTED
+  CONTENT_APPROVED
+  PUBLISHED
+}
+
+enum DataLabel {
+  VERIFIED
+  ESTIMATED
+  USER_SUBMITTED
+  UNAVAILABLE
+}
+
+enum PaymentOrderStatus {
+  CREATED
+  PAID
+  FAILED
+}
+
+enum CreditTransactionReason {
+  TOPUP
+  SUBSCRIPTION_RENEWAL
+  DISCOVERY_SEARCH
+  CREATOR_PROFILE_LOOKUP
+  AI_AGENT_RUN
+  MANUAL_ADJUSTMENT
+}
+
+enum MarketplaceListingStatus {
+  OPEN
+  CLOSED
+}
+
+enum MarketplaceApplicationStatus {
+  PENDING
+  ACCEPTED
+  REJECTED
+}
+
+/// The tenant root. Every Agency-owned record traces back here.
+model Agency {
+  id        String   @id @default(cuid())
+  name      String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  users               User[]
+  workspaces          ClientWorkspace[]
+  subscription        Subscription?
+  paymentOrders       PaymentOrder[]
+  creditTransactions  CreditTransaction[]
+  marketplaceListings MarketplaceListing[]
+  competitorHandles   CompetitorHandle[]
+
+  @@map("agencies")
+}
+
+/// Staff seats on an Agency, scoped by role.
+model User {
+  id           String   @id @default(cuid())
+  agencyId     String?
+  agency       Agency?  @relation(fields: [agencyId], references: [id], onDelete: SetNull)
+  email        String   @unique
+  passwordHash String?
+  googleId     String?  @unique
+  role         Role     @default(AGENCY)
+  name         String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  marketplaceApplications MarketplaceApplication[]
+  passwordResetTokens     PasswordResetToken[]
+
+  @@index([agencyId])
+  @@map("users")
+}
+
+/// One-time, short-lived token for the forgot-password / reset-password flow. We store a hash
+/// of the token (never the raw value) so a leaked database row can't be replayed directly,
+/// the same way password hashes work. A row is consumed (usedAt set) on first successful use
+/// so a reset link can't be replayed even inside its expiry window.
+model PasswordResetToken {
+  id         String    @id @default(cuid())
+  userId     String
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash  String    @unique
+  expiresAt  DateTime
+  usedAt     DateTime?
+  createdAt  DateTime  @default(now())
+
+  @@index([userId])
+  @@map("password_reset_tokens")
+}
+
+/// One Agency's plan + credit balance. 1:1 with Agency.
+model Subscription {
+  id          String   @id @default(cuid())
+  agencyId    String   @unique
+  agency      Agency   @relation(fields: [agencyId], references: [id], onDelete: Cascade)
+  plan        PlanTier @default(FREE)
+  credits     Int      @default(0)
+  renewsAt    DateTime?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@map("subscriptions")
+}
+
+/// A Razorpay order created for a top-up or a subscription renewal. One row per order attempt;
+/// the webhook flips status CREATED -> PAID (or FAILED) and never trusts the client-side redirect alone.
+model PaymentOrder {
+  id               String             @id @default(cuid())
+  agencyId         String
+  agency           Agency             @relation(fields: [agencyId], references: [id], onDelete: Cascade)
+  razorpayOrderId  String             @unique
+  razorpayPaymentId String?
+  amountInPaise    Int
+  currency         String             @default("INR")
+  purpose          String // "TOPUP" | "SUBSCRIPTION_RENEWAL" — kept as a plain string so new purposes don't need a migration
+  creditsGranted   Int
+  status           PaymentOrderStatus @default(CREATED)
+  createdAt        DateTime           @default(now())
+  updatedAt        DateTime           @updatedAt
+
+  @@index([agencyId])
+  @@map("payment_orders")
+}
+
+/// A public campaign opportunity an agency/brand posts so creators can discover and apply to
+/// it directly — the Marketplace module (PRD gap #: two-sided creator/brand matching).
+model MarketplaceListing {
+  id          String                   @id @default(cuid())
+  agencyId    String
+  agency      Agency                   @relation(fields: [agencyId], references: [id], onDelete: Cascade)
+  title       String
+  description String
+  niche       String?
+  platform    Platform?
+  budgetMin   Int?
+  budgetMax   Int?
+  status      MarketplaceListingStatus @default(OPEN)
+  createdAt   DateTime                 @default(now())
+  updatedAt   DateTime                 @updatedAt
+
+  applications MarketplaceApplication[]
+
+  @@index([agencyId])
+  @@map("marketplace_listings")
+}
+
+/// A creator's application to a MarketplaceListing. Deliberately NOT tied to the `Creator`
+/// model / tenant scoping — anyone with a handle can apply without first being onboarded by
+/// an agency, which is the point of a two-sided marketplace.
+model MarketplaceApplication {
+  id               String                        @id @default(cuid())
+  listingId        String
+  listing          MarketplaceListing            @relation(fields: [listingId], references: [id], onDelete: Cascade)
+  handle           String
+  platform         Platform
+  message          String?
+  status           MarketplaceApplicationStatus  @default(PENDING)
+  // Set only when a signed-in INFLUENCER user applies (via the authenticated apply route), so
+  // they can see their own application history. Anonymous/public applications (the common case,
+  // since most creators won't have an InfluSetu account) leave this null — that's expected, not
+  // a missing migration.
+  appliedByUserId  String?
+  appliedByUser    User?                         @relation(fields: [appliedByUserId], references: [id], onDelete: SetNull)
+  createdAt        DateTime                      @default(now())
+  updatedAt        DateTime                      @updatedAt
+
+  @@index([listingId])
+  @@index([appliedByUserId])
+  @@map("marketplace_applications")
+}
+
+/// A competitor handle an agency tracks for the Brand Monitoring module. Comparison data is
+/// fetched live via the existing CreatorDataProvider — no separate scraping pipeline needed.
+model CompetitorHandle {
+  id        String   @id @default(cuid())
+  agencyId  String
+  agency    Agency   @relation(fields: [agencyId], references: [id], onDelete: Cascade)
+  label     String // e.g. the brand/campaign name this handle is tracked under
+  handle    String
+  platform  Platform
+  createdAt DateTime @default(now())
+
+  @@index([agencyId])
+  @@map("competitor_handles")
+}
+
+/// An append-only ledger of every credit debit/credit, so a Subscription's `credits` balance
+/// is always reconstructable and auditable (PRD "Security and data governance").
+model CreditTransaction {
+  id        String                  @id @default(cuid())
+  agencyId  String
+  agency    Agency                  @relation(fields: [agencyId], references: [id], onDelete: Cascade)
+  amount    Int // positive = credit added, negative = credit spent
+  reason    CreditTransactionReason
+  metadata  String? // free-form JSON string, e.g. {"campaignId": "..."} or {"paymentOrderId": "..."}
+  createdAt DateTime                @default(now())
+
+  @@index([agencyId, createdAt])
+  @@map("credit_transactions")
+}
+
+/// A brand/client an Agency manages. Data under one workspace never crosses to another.
+model ClientWorkspace {
+  id        String   @id @default(cuid())
+  agencyId  String
+  agency    Agency   @relation(fields: [agencyId], references: [id], onDelete: Cascade)
+  name      String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  campaigns Campaign[]
+
+  @@index([agencyId])
+  @@map("client_workspaces")
+}
+
+model Campaign {
+  id          String         @id @default(cuid())
+  workspaceId String
+  workspace   ClientWorkspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  name        String
+  budget      Int?
+  goal        String?
+  status      CampaignStatus @default(DRAFT)
+  deadline    DateTime?
+  createdAt   DateTime       @default(now())
+  updatedAt   DateTime       @updatedAt
+
+  creators CampaignCreator[]
+
+  @@index([workspaceId])
+  @@map("campaigns")
+}
+
+/// A public creator record, built from CreatorDataProvider lookups — never a creator's private credentials.
+model Creator {
+  id         String    @id @default(cuid())
+  handle     String
+  platform   Platform
+  niche      String?
+  location   String?
+  language   String?
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+
+  metrics          CreatorMetric[]
+  campaignCreators CampaignCreator[]
+
+  @@unique([handle, platform])
+  @@map("creators")
+}
+
+/// Join table: which creators are assigned to which campaign, and their status in that campaign.
+model CampaignCreator {
+  id         String                @id @default(cuid())
+  campaignId String
+  campaign   Campaign              @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  creatorId  String
+  creator    Creator               @relation(fields: [creatorId], references: [id], onDelete: Cascade)
+  status     CampaignCreatorStatus @default(INVITED)
+  agreedFee  Int?
+  createdAt  DateTime              @default(now())
+  updatedAt  DateTime              @updatedAt
+
+  @@unique([campaignId, creatorId])
+  @@index([creatorId])
+  @@map("campaign_creators")
+}
+
+/// A dated snapshot of a creator's public metrics, refreshed on a schedule (not per-search).
+model CreatorMetric {
+  id             String    @id @default(cuid())
+  creatorId      String
+  creator        Creator   @relation(fields: [creatorId], references: [id], onDelete: Cascade)
+  capturedAt     DateTime  @default(now())
+  followers      Int?
+  engagementRate Float?
+  authenticity   Int?      // 0-100 estimate, see PRD "Fake Followers / Engagement Quality"
+  label          DataLabel @default(ESTIMATED)
+
+  @@index([creatorId, capturedAt])
+  @@map("creator_metrics")
+}
